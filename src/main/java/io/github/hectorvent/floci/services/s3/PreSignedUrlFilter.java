@@ -14,7 +14,9 @@ import javax.crypto.spec.SecretKeySpec;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.stream.Collectors;
 
 @Provider
@@ -40,9 +42,18 @@ public class PreSignedUrlFilter implements ContainerRequestFilter {
     public void filter(ContainerRequestContext requestContext) {
         var queryParams = requestContext.getUriInfo().getQueryParameters();
 
-        // Only process if this is a pre-signed URL request
-        String algorithm = queryParams.getFirst("X-Amz-Algorithm");
-        if (algorithm == null) {
+        // SigV4 presigned URLs include X-Amz-Algorithm; SigV2 uses AWSAccessKeyId + Signature
+        boolean isSigV4 = queryParams.getFirst("X-Amz-Algorithm") != null;
+        boolean isSigV2 = !isSigV4
+                && queryParams.getFirst("AWSAccessKeyId") != null
+                && queryParams.getFirst("Signature") != null;
+
+        if (isSigV2) {
+            filterSigV2(requestContext);
+            return;
+        }
+
+        if (!isSigV4) {
             return;
         }
 
@@ -116,6 +127,49 @@ public class PreSignedUrlFilter implements ContainerRequestFilter {
         }
     }
 
+    private void filterSigV2(ContainerRequestContext requestContext) {
+        var queryParams = requestContext.getUriInfo().getQueryParameters();
+        String accessKeyId = queryParams.getFirst("AWSAccessKeyId");
+        String signature = queryParams.getFirst("Signature");
+        String expiresStr = queryParams.getFirst("Expires");
+
+        if (accessKeyId == null || signature == null || expiresStr == null) {
+            requestContext.abortWith(errorResponse(403, "AccessDenied",
+                    "Missing required presigned URL parameters."));
+            return;
+        }
+
+        long expires;
+        try {
+            expires = Long.parseLong(expiresStr);
+        } catch (NumberFormatException e) {
+            requestContext.abortWith(errorResponse(403, "AccessDenied",
+                    "Invalid Expires value."));
+            return;
+        }
+
+        // Check expiration (SigV2 Expires is Unix epoch seconds)
+        if (Instant.now().getEpochSecond() > expires) {
+            requestContext.abortWith(errorResponse(403, "AccessDenied",
+                    "Request has expired."));
+            return;
+        }
+
+        if (s3Service.isAuthEnforced()) {
+            String secretKey = resolveSecretKey(accessKeyId);
+            if (secretKey == null) {
+                requestContext.abortWith(errorResponse(403, "InvalidAccessKeyId",
+                        "The AWS Access Key Id you provided does not exist in our records."));
+                return;
+            }
+
+            if (!verifySigV2Signature(requestContext, signature, secretKey)) {
+                requestContext.abortWith(errorResponse(403, "SignatureDoesNotMatch",
+                        "The request signature we calculated does not match the signature you provided."));
+            }
+        }
+    }
+
     private boolean verifySigV4Signature(ContainerRequestContext requestContext,
                                         String signature, String secretKey) {
         try {
@@ -182,6 +236,43 @@ public class PreSignedUrlFilter implements ContainerRequestFilter {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private boolean verifySigV2Signature(ContainerRequestContext requestContext,
+                                        String signature, String secretKey) {
+        try {
+            var queryParams = requestContext.getUriInfo().getQueryParameters();
+            String expires = queryParams.getFirst("Expires");
+            String method = requestContext.getMethod();
+            String path = requestContext.getUriInfo().getRequestUri().getRawPath();
+
+            // SigV2 StringToSign: HTTP-VERB + "\n" + Content-MD5 + "\n" + Content-Type + "\n"
+            //                     + Expires + "\n" + CanonicalizedAmzHeaders + CanonicalizedResource
+            String contentMd5 = requestContext.getHeaderString("Content-MD5");
+            String contentType = requestContext.getHeaderString("Content-Type");
+
+            String stringToSign = method + "\n"
+                    + (contentMd5 != null ? contentMd5 : "") + "\n"
+                    + (contentType != null ? contentType : "") + "\n"
+                    + expires + "\n"
+                    + path;
+
+            byte[] expectedBytes = hmacSha1(secretKey.getBytes(StandardCharsets.UTF_8), stringToSign);
+            String expectedSignature = Base64.getEncoder().encodeToString(expectedBytes);
+
+            String decodedSignature = URLDecoder.decode(signature, StandardCharsets.UTF_8);
+            return MessageDigest.isEqual(
+                    expectedSignature.getBytes(StandardCharsets.UTF_8),
+                    decodedSignature.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static byte[] hmacSha1(byte[] key, String data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA1");
+        mac.init(new SecretKeySpec(key, "HmacSHA1"));
+        return mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
     }
 
     private String resolveSecretKey(String accessKeyId) {

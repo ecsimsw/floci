@@ -36,7 +36,13 @@ final class S3RequestAuthorizationParser {
 
     static boolean isSigned(String authorization, MultivaluedMap<String, String> queryParameters) {
         return (authorization != null && !authorization.isBlank())
-                || queryParameters.containsKey("X-Amz-Algorithm");
+                || queryParameters.containsKey("X-Amz-Algorithm")
+                || isSigV2Presigned(queryParameters);
+    }
+
+    private static boolean isSigV2Presigned(MultivaluedMap<String, String> queryParameters) {
+        return queryParameters.containsKey("AWSAccessKeyId")
+                && queryParameters.containsKey("Signature");
     }
 
     static S3Service.RequestAuthorization parseIfRequired(
@@ -76,6 +82,15 @@ final class S3RequestAuthorizationParser {
                 throw new AwsException(AUTHORIZATION_QUERY_PARAMETERS_ERROR_CODE,
                         AUTHORIZATION_QUERY_PARAMETERS_ERROR_MESSAGE,
                         AUTHORIZATION_QUERY_PARAMETERS_ERROR_STATUS);
+            }
+            return new S3Service.RequestAuthorization(true, accessKeyId);
+        }
+
+        if (isSigV2Presigned(queryParameters)) {
+            String accessKeyId = queryParameters.getFirst("AWSAccessKeyId");
+            if (isBlank(accessKeyId)) {
+                throw new AwsException("AccessDenied",
+                        "Missing required presigned URL parameters.", 403);
             }
             return new S3Service.RequestAuthorization(true, accessKeyId);
         }
